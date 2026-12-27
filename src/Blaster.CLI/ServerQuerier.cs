@@ -2,6 +2,7 @@
 // Blaster (C) Copyright 2014 AlliedModders LLC
 
 using System.Net;
+using System.Net.Sockets;
 using Blaster.Batch;
 using Blaster.Valve;
 using Microsoft.Extensions.Logging;
@@ -62,9 +63,9 @@ public class CliServerQuerier
 
         try
         {
-            // Keyed by endpoint so the GMS-reported player/bot counts travel with each server into the
-            // A2S pass, where they override the server's own (more easily spoofable) counts.
-            var masterServers = new Dictionary<string, MasterServerEntry>();
+            // Keyed by endpoint so the GMS-reported player/bot counts and discovered AppId travel with
+            // each server into the A2S pass, where they override the server's own (more easily spoofable) counts.
+            var masterServers = new Dictionary<string, (MasterServerEntry Entry, int AppId)>();
             var fakeIpServers = new List<FakeIpServer>();
 
             // One querier kept alive for the whole run so fake-IP servers can be queried after the
@@ -82,7 +83,7 @@ public class CliServerQuerier
                     {
                         foreach (var server in servers)
                         {
-                            masterServers[server.EndPoint.ToString()] = server;
+                            masterServers[server.EndPoint.ToString()] = (server, appId);
                         }
                         return Task.CompletedTask;
                     });
@@ -119,11 +120,12 @@ public class CliServerQuerier
                     return;
                 }
 
-                var serverList = masterServers.Values.ToList();
-                var batch = new ServerBatch(serverList, appIds, skipInfo, skipRules);
+                // Spread ports hosted on the same IP evenly across the batch to avoid burst rate-limiting.
+                var serverList = InterleaveByHost(masterServers.Values, item => item.Entry.EndPoint.Address);
+                var batch = new ServerBatch(serverList, skipInfo, skipRules);
 
                 // Report progress so the (otherwise silent) A2S pass doesn't look hung.
-                var progress = new ProgressLogger(_loggerFactory.CreateLogger<CliServerQuerier>(), serverList.Count);
+                var progress = new ProgressLogger(_loggerFactory.CreateLogger<CliServerQuerier>(), batch.Count);
 
                 var processor = new BatchProcessor(item =>
                 {
@@ -158,6 +160,56 @@ public class CliServerQuerier
     }
 
     /// <summary>
+    /// Spreads endpoints sharing the same physical IP address evenly across the entire query list
+    /// so concurrent workers do not burst-flood multi-instance hosts.
+    /// </summary>
+    internal static List<T> InterleaveByHost<T>(IEnumerable<T> items, Func<T, IPAddress> addressSelector)
+    {
+        var groups = items
+            .GroupBy(addressSelector)
+            .Select(g => g.ToList())
+            .OrderByDescending(g => g.Count)
+            .ToList();
+
+        if (groups.Count == 0)
+        {
+            return [];
+        }
+
+        int maxHostCount = groups[0].Count;
+        if (maxHostCount <= 1)
+        {
+            return groups.SelectMany(g => g).ToList();
+        }
+
+        var buckets = new List<T>[maxHostCount];
+        for (int b = 0; b < maxHostCount; b++)
+        {
+            buckets[b] = [];
+        }
+
+        int hostOffset = 0;
+        foreach (var group in groups)
+        {
+            int k = group.Count;
+            for (int i = 0; i < k; i++)
+            {
+                int bucketIndex = (int)((((long)i * maxHostCount) / k + hostOffset) % maxHostCount);
+                buckets[bucketIndex].Add(group[i]);
+            }
+            hostOffset++;
+        }
+
+        var interleaved = new List<T>(groups.Sum(g => g.Count));
+        foreach (var bucket in buckets)
+        {
+            interleaved.AddRange(bucket);
+        }
+
+        return interleaved;
+    }
+
+    /// <summary>
     /// Queries fake-IP (SDR) servers via QueryByFakeIP. Runs concurrently with the UDP A2S batch; the
     /// underlying transport serializes/throttles the calls itself.
     /// </summary>
@@ -167,6 +219,7 @@ public class CliServerQuerier
         foreach (var fake in servers)
         {
             var result = new QueryResult { Server = fake.EndPoint.ToString(), AppId = (int)fake.AppId };
+            bool fakeInfoFailed = false;
 
             if (!skipInfo)
             {
@@ -182,31 +235,40 @@ public class CliServerQuerier
                     else
                     {
                         result.InfoError = "QueryByFakeIP returned no data";
+                        fakeInfoFailed = true;
                     }
                 }
                 catch (Exception ex)
                 {
                     result.InfoError = $"QueryByFakeIP failed: {ex.Message}";
+                    fakeInfoFailed = true;
                 }
             }
 
             if (!skipRules)
             {
-                try
+                if (fakeInfoFailed)
                 {
-                    var rules = await querier.QueryFakeServerRulesAsync(fake);
-                    if (rules != null)
-                    {
-                        result.Rules = rules;
-                    }
-                    else
-                    {
-                        result.RulesError = "QueryByFakeIP returned no rules data";
-                    }
+                    result.RulesError = $"QueryByFakeIP rules skipped: {result.InfoError}";
                 }
-                catch (Exception ex)
+                else
                 {
-                    result.RulesError = $"QueryByFakeIP rules failed: {ex.Message}";
+                    try
+                    {
+                        var rules = await querier.QueryFakeServerRulesAsync(fake);
+                        if (rules != null)
+                        {
+                            result.Rules = rules;
+                        }
+                        else
+                        {
+                            result.RulesError = "QueryByFakeIP returned no rules data";
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        result.RulesError = $"QueryByFakeIP rules failed: {ex.Message}";
+                    }
                 }
             }
 
@@ -219,7 +281,7 @@ public class CliServerQuerier
         }
     }
 
-    private void PruneSpamHosts(Dictionary<string, MasterServerEntry> servers, IReadOnlyCollection<IPAddress> spamHosts)
+    private void PruneSpamHosts(Dictionary<string, (MasterServerEntry Entry, int AppId)> servers, IReadOnlyCollection<IPAddress> spamHosts)
     {
         if (spamHosts.Count == 0)
         {
@@ -227,7 +289,7 @@ public class CliServerQuerier
         }
 
         var spam = spamHosts as ISet<IPAddress> ?? spamHosts.ToHashSet();
-        var doomed = servers.Where(kv => spam.Contains(kv.Value.EndPoint.Address)).Select(kv => kv.Key).ToList();
+        var doomed = servers.Where(kv => spam.Contains(kv.Value.Entry.EndPoint.Address)).Select(kv => kv.Key).ToList();
         foreach (var key in doomed)
         {
             servers.Remove(key);
@@ -249,6 +311,8 @@ public class CliServerQuerier
         {
             using (var querier = new ServerQuerier(item.Server, TimeSpan.FromSeconds(5)))
             {
+                bool infoUnreachable = false;
+
                 // Query server info
                 if (!item.SkipInfo)
                 {
@@ -262,19 +326,30 @@ public class CliServerQuerier
                     catch (Exception ex)
                     {
                         result.InfoError = $"Info query failed: {ex.Message}";
+                        if (ex is TimeoutException or SocketException)
+                        {
+                            infoUnreachable = true;
+                        }
                     }
                 }
 
-                // Query server rules
+                // Query server rules (skip if A2S_INFO already timed out or hit a socket error)
                 if (!item.SkipRules)
                 {
-                    try
+                    if (infoUnreachable)
                     {
-                        result.Rules = querier.QueryRules();
+                        result.RulesError = $"Rules query skipped: {result.InfoError}";
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        result.RulesError = $"Rules query failed: {ex.Message}";
+                        try
+                        {
+                            result.Rules = querier.QueryRules();
+                        }
+                        catch (Exception ex)
+                        {
+                            result.RulesError = $"Rules query failed: {ex.Message}";
+                        }
                     }
                 }
             }
@@ -327,11 +402,25 @@ public class ServerBatch : IBatch
 {
     private readonly List<ServerQueryItem> _items;
 
+    public ServerBatch(IEnumerable<(MasterServerEntry Entry, int AppId)> servers, bool skipInfo, bool skipRules)
+    {
+        _items = servers
+            .Select(s => new ServerQueryItem
+            {
+                Entry = s.Entry,
+                AppId = s.AppId,
+                SkipInfo = skipInfo,
+                SkipRules = skipRules
+            })
+            .ToList();
+    }
+
     public ServerBatch(IEnumerable<MasterServerEntry> servers, int[] appIds, bool skipInfo, bool skipRules)
     {
         _items = new List<ServerQueryItem>();
+        var interleaved = CliServerQuerier.InterleaveByHost(servers, s => s.EndPoint.Address);
 
-        foreach (var server in servers)
+        foreach (var server in interleaved)
         {
             foreach (var appId in appIds)
             {

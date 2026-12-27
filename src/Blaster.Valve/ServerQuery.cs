@@ -58,10 +58,14 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
 
         byte[] response = _socket.Recv();
 
-        // Check if we got a challenge response
-        if (response.Length > 4 && response[4] == ValveConstants.S2C_CHALLENGE)
+        // Allow up to 3 challenge handshakes (handles rotating challenges / DDoS proxies)
+        for (int attempt = 0;
+             attempt < 3 &&
+             response.Length >= 9 &&
+             BitConverter.ToInt32(response, 0) == -1 &&
+             response[4] == ValveConstants.S2C_CHALLENGE;
+             attempt++)
         {
-            // Re-send with challenge
             var challengePacket = new PacketBuilder();
             challengePacket.WriteBytes([0xff, 0xff, 0xff, 0xff, ValveConstants.A2S_INFO]);
             challengePacket.WriteCString("Source Engine Query");
@@ -101,6 +105,11 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
 
     private static void ParseA2SInfoReply(ServerInfo info, byte[] data)
     {
+        if (data.Length < 5)
+        {
+            throw new ServerQueryException("Info response too short");
+        }
+
         var reader = new PacketReader(data);
 
         if (reader.ReadInt32() != -1)
@@ -272,7 +281,11 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
     {
         byte[] data = QueryRulesInternal();
 
-        // Check packet header type
+        if (data.Length < 4)
+        {
+            throw new ServerQueryException("Rules response too short");
+        }
+
         int header = BitConverter.ToInt32(data, 0);
 
         return header switch
@@ -285,80 +298,123 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
 
     private byte[] QueryRulesInternal()
     {
-        // Try to get a successful challenge, with up to 3 rechallenges
-        byte[] data = QueryRulesWithChallenge();
+        ServerQueryException? lastError = null;
 
+        // Try to get a successful challenge/reply, with up to 3 attempts
         for (int i = 0; i < 3; i++)
         {
             try
             {
-                return data;
+                return QueryRulesWithChallenge();
             }
             catch (ServerQueryException ex) when (ex.Message == "confused challenge")
             {
-                data = QueryRulesWithChallenge();
+                lastError = ex;
             }
         }
 
-        return data;
+        throw lastError ?? new ServerQueryException("confused challenge");
     }
 
     private byte[] QueryRulesWithChallenge()
     {
-        var query = new byte[]
-        {
+        byte[] query =
+        [
             0xff, 0xff, 0xff, 0xff,
             ValveConstants.A2S_RULES,
             0xff, 0xff, 0xff, 0xff
-        };
+        ];
 
         _socket.Send(query);
-        byte[] data = _socket.Recv();
+        byte[] data = RecvNonStaleRulesPacket();
 
-        // Sanity check the header
-        int header = BitConverter.ToInt32(data, 0);
-        if (header == -2)
+        // Allow up to 3 challenge rotations (e.g. expiring token or DDoS mitigation proxy)
+        for (int challengeAttempt = 0; challengeAttempt < 3; challengeAttempt++)
         {
-            return data; // Immediate rules reply
+            int header = BitConverter.ToInt32(data, 0);
+            if (header == -2)
+            {
+                return data; // Multi-packet rules reply
+            }
+
+            if (header != -1)
+            {
+                throw new ServerQueryException($"Bad packet header: {header}");
+            }
+
+            if (data.Length < 5)
+            {
+                throw new ServerQueryException("Rules response too short");
+            }
+
+            switch (data[4])
+            {
+                case ValveConstants.S2A_RULES:
+                    return data; // Immediate single-packet rules response
+
+                case ValveConstants.S2C_CHALLENGE:
+                    if (data.Length < 9)
+                    {
+                        throw new ServerQueryException("Challenge response too short");
+                    }
+
+                    byte[] challengeReply =
+                    [
+                        0xff, 0xff, 0xff, 0xff,
+                        ValveConstants.A2S_RULES,
+                        data[5], data[6], data[7], data[8]
+                    ];
+
+                    _socket.Send(challengeReply);
+                    data = RecvNonStaleRulesPacket();
+                    break;
+
+                default:
+                    throw new ServerQueryException(
+                        challengeAttempt == 0
+                            ? $"Bad challenge response: {data[4]}"
+                            : "Bad rules reply");
+            }
         }
 
-        if (header != -1)
+        int finalHeader = BitConverter.ToInt32(data, 0);
+        if (finalHeader == -2 ||
+            (finalHeader == -1 && data.Length >= 5 && data[4] == ValveConstants.S2A_RULES))
         {
-            throw new ServerQueryException($"Bad packet header: {header}");
+            return data;
         }
 
-        if (data.Length < 5)
+        throw new ServerQueryException("confused challenge");
+    }
+
+    /// <summary>
+    /// Reads the next datagram for A2S_RULES while discarding up to 3 stale A2S_INFO / A2S_PLAYER
+    /// replies that may still sit in the UDP receive buffer from an earlier query.
+    /// </summary>
+    private byte[] RecvNonStaleRulesPacket()
+    {
+        for (int skipped = 0; skipped < 3; skipped++)
         {
-            throw new ServerQueryException("Rules response too short");
+            byte[] data = _socket.Recv();
+
+            if (data.Length < 4)
+            {
+                throw new ServerQueryException("Rules response too short");
+            }
+
+            int header = BitConverter.ToInt32(data, 0);
+            if (header == -1 && data.Length >= 5 &&
+                (data[4] == ValveConstants.S2A_INFO_SOURCE ||
+                 data[4] == ValveConstants.S2A_INFO_GOLDSRC ||
+                 data[4] == ValveConstants.S2A_PLAYER))
+            {
+                continue;
+            }
+
+            return data;
         }
 
-        // Check for challenge byte
-        switch (data[4])
-        {
-            case ValveConstants.S2A_RULES:
-                // Immediate rules response
-                return data;
-            case ValveConstants.S2A_INFO_SOURCE:
-            case ValveConstants.S2A_PLAYER:
-                // Wrong reply type - retry
-                throw new ServerQueryException("confused challenge");
-            case ValveConstants.S2C_CHALLENGE:
-                // Ok, continue with challenge
-                break;
-            default:
-                throw new ServerQueryException($"Bad challenge response: {data[4]}");
-        }
-
-        // Send rules query with challenge
-        var challengeReply = new byte[]
-        {
-            0xff, 0xff, 0xff, 0xff,
-            ValveConstants.A2S_RULES,
-            data[5], data[6], data[7], data[8]
-        };
-
-        _socket.Send(challengeReply);
-        return _socket.Recv();
+        throw new ServerQueryException("confused challenge");
     }
 
     private Dictionary<string, string> ProcessMultiPacketRules(byte[] data)
@@ -367,102 +423,260 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
         return ProcessRules(fullData, compressed);
     }
 
-    private (byte[], bool) WaitForMultiPacketReply(byte[] data)
+    private (byte[], bool) WaitForMultiPacketReply(byte[] firstData)
     {
-        if (_cachedInfo == null)
+        bool isGoldSrc = IsGoldSrcMultiPacket(firstData);
+
+        var firstFrag = DecodeRawFragment(firstData, isGoldSrc);
+        if (firstFrag.TotalPackets == 0)
         {
-            throw new ServerQueryException("Must query A2S_INFO first");
+            throw new ServerQueryException("Invalid total packet count in multi-packet reply");
         }
 
-        var header = DecodeMultiPacketHeader(_cachedInfo, data);
-        var packets = new MultiPacketHeader?[header.TotalPackets];
-        int received = 0;
-        int fullSize = 0;
+        uint expectedSequenceId = firstFrag.SequenceId & 0x7fffffffu;
+        bool compressed = firstFrag.Compressed;
+        var rawFragments = new byte[]?[firstFrag.TotalPackets];
 
-        while (true)
+        if (firstFrag.PacketNumber >= rawFragments.Length)
         {
-            if (header.PacketNumber >= packets.Length)
+            throw new ServerQueryException("Packet number out of sequence");
+        }
+
+        rawFragments[firstFrag.PacketNumber] = firstFrag.RawAfterBaseHeader;
+        int received = 1;
+
+        // Once the first fragment has arrived, remaining fragments are already in flight.
+        // Lower the socket timeout for follow-up fragments so dropped packets fail faster.
+        var fragmentTimeout = _timeout > TimeSpan.FromMilliseconds(1500)
+            ? TimeSpan.FromMilliseconds(1500)
+            : _timeout;
+
+        int maxExtraDatagrams = firstFrag.TotalPackets * 2 + 4;
+        int extraDatagrams = 0;
+
+        if (received < rawFragments.Length && fragmentTimeout != _timeout)
+        {
+            _socket.SetTimeout(fragmentTimeout);
+        }
+
+        try
+        {
+            while (received < rawFragments.Length)
             {
-                throw new ServerQueryException("Packet number out of sequence");
+                byte[] nextData = _socket.Recv();
+
+                if (nextData.Length < (isGoldSrc ? 9 : 10) || BitConverter.ToInt32(nextData, 0) != -2)
+                {
+                    if (++extraDatagrams > maxExtraDatagrams)
+                    {
+                        throw new ServerQueryException("Too many unexpected packets during multi-packet reply");
+                    }
+                    continue;
+                }
+
+                var frag = DecodeRawFragment(nextData, isGoldSrc);
+
+                if ((frag.SequenceId & 0x7fffffffu) != expectedSequenceId ||
+                    frag.TotalPackets != rawFragments.Length)
+                {
+                    if (++extraDatagrams > maxExtraDatagrams)
+                    {
+                        throw new ServerQueryException("Multi-packet sequence mismatch");
+                    }
+                    continue;
+                }
+
+                if (frag.PacketNumber >= rawFragments.Length)
+                {
+                    throw new ServerQueryException("Packet number out of sequence");
+                }
+
+                // Ignore duplicate UDP datagrams instead of aborting the whole query
+                if (rawFragments[frag.PacketNumber] != null)
+                {
+                    if (++extraDatagrams > maxExtraDatagrams)
+                    {
+                        throw new ServerQueryException("Too many duplicate packets");
+                    }
+                    continue;
+                }
+
+                rawFragments[frag.PacketNumber] = frag.RawAfterBaseHeader;
+                received++;
+                compressed |= frag.Compressed;
+            }
+        }
+        finally
+        {
+            if (fragmentTimeout != _timeout)
+            {
+                _socket.SetTimeout(_timeout);
+            }
+        }
+
+        byte[] frag0 = rawFragments[0]
+            ?? throw new ServerQueryException("Missing fragment 0 in multi-packet reply");
+
+        int extraHeaderBytes = isGoldSrc ? 0 : DetectSourceExtraHeaderBytes(frag0, compressed);
+
+        int fullSize = 0;
+        for (int i = 0; i < rawFragments.Length; i++)
+        {
+            byte[] part = rawFragments[i]
+                ?? throw new ServerQueryException($"Missing fragment {i} in multi-packet reply");
+
+            if (part.Length < extraHeaderBytes)
+            {
+                throw new ServerQueryException("Multi-packet fragment too short");
             }
 
-            if (packets[header.PacketNumber] != null)
-            {
-                throw new ServerQueryException("Duplicate packet");
-            }
-
-            packets[header.PacketNumber] = header;
-            fullSize += header.Payload.Length;
-            received++;
-
-            if (received == packets.Length)
-            {
-                break;
-            }
-
-            byte[] nextData = _socket.Recv();
-            header = DecodeMultiPacketHeader(_cachedInfo, nextData);
+            fullSize += part.Length - extraHeaderBytes;
         }
 
         byte[] payload = new byte[fullSize];
         int cursor = 0;
-        foreach (var pkt in packets)
+        for (int i = 0; i < rawFragments.Length; i++)
         {
-            if (pkt == null) continue;
-            Array.Copy(pkt.Value.Payload, 0, payload, cursor, pkt.Value.Payload.Length);
-            cursor += pkt.Value.Payload.Length;
+            byte[] part = rawFragments[i]!;
+            int copyLen = part.Length - extraHeaderBytes;
+            Array.Copy(part, extraHeaderBytes, payload, cursor, copyLen);
+            cursor += copyLen;
         }
 
-        return (payload, packets[0]?.Compressed ?? false);
+        return (payload, !isGoldSrc && compressed);
     }
 
-    private static MultiPacketHeader DecodeMultiPacketHeader(ServerInfo info, byte[] data)
+    private bool IsGoldSrcMultiPacket(byte[] firstData)
     {
-        var reader = new PacketReader(data);
-        int header = reader.ReadInt32();
+        if (_cachedInfo != null)
+        {
+            return _cachedInfo.DetermineGameEngine() == GameEngine.Goldsrc;
+        }
 
-        if (header != -2)
+        // Fallback if A2S_INFO was not cached: GoldSrc fragment 0 has a 9-byte header
+        // followed directly by FF-FF-FF-FF at offset 9 (in Source, byte 9 is PacketNumber == 0x00).
+        return firstData.Length >= 14 &&
+               (firstData[8] & 0xf0) == 0 &&
+               (firstData[8] & 0x0f) >= 2 &&
+               firstData[9] == 0xff &&
+               firstData[10] == 0xff &&
+               firstData[11] == 0xff &&
+               firstData[12] == 0xff;
+    }
+
+    private static RawMultiPacketFragment DecodeRawFragment(byte[] data, bool isGoldSrc)
+    {
+        if (data.Length < (isGoldSrc ? 9 : 10))
+        {
+            throw new ServerQueryException("Multi-packet header too short");
+        }
+
+        var reader = new PacketReader(data);
+        if (reader.ReadInt32() != -2)
         {
             throw new ServerQueryException("Bad packet header");
         }
 
-        var multiHeader = new MultiPacketHeader
+        uint sequenceId = reader.ReadUInt32();
+
+        if (isGoldSrc)
         {
-            SequenceId = reader.ReadUInt32()
-        };
-
-        switch (info.DetermineGameEngine())
-        {
-            case GameEngine.Goldsrc:
-                byte pkt = reader.ReadUInt8();
-                multiHeader.PacketNumber = (byte)((pkt >> 4) & 0xf);
-                multiHeader.TotalPackets = (byte)(pkt & 0xf);
-                break;
-
-            case GameEngine.Source:
-                multiHeader.Compressed = (multiHeader.SequenceId & 0x80000000) != 0;
-                multiHeader.TotalPackets = reader.ReadUInt8();
-                multiHeader.PacketNumber = reader.ReadUInt8();
-                if (!info.IsPreOrangeBox())
-                {
-                    multiHeader.PacketSize = reader.ReadUInt16();
-                }
-                break;
-
-            default:
-                throw new ServerQueryException("Unknown game engine");
+            byte pkt = reader.ReadUInt8();
+            return new RawMultiPacketFragment
+            {
+                SequenceId = sequenceId,
+                PacketNumber = (byte)((pkt >> 4) & 0x0f),
+                TotalPackets = (byte)(pkt & 0x0f),
+                Compressed = false,
+                RawAfterBaseHeader = reader.RemainingBytes.ToArray()
+            };
         }
 
-        multiHeader.HeaderSize = reader.Position;
-        multiHeader.Payload = reader.RemainingBytes.ToArray();
+        byte totalPackets = reader.ReadUInt8();
+        byte packetNumber = reader.ReadUInt8();
 
-        return multiHeader;
+        return new RawMultiPacketFragment
+        {
+            SequenceId = sequenceId,
+            TotalPackets = totalPackets,
+            PacketNumber = packetNumber,
+            Compressed = (sequenceId & 0x80000000u) != 0,
+            RawAfterBaseHeader = reader.RemainingBytes.ToArray()
+        };
+    }
+
+    /// <summary>
+    /// Auto-detects whether a Source multi-packet response uses the 10-byte Pre-OrangeBox header (returns 0)
+    /// or the 12-byte OrangeBox+ header containing uint16 PacketSize (returns 2) by inspecting Fragment 0.
+    /// </summary>
+    private int DetectSourceExtraHeaderBytes(byte[] frag0, bool compressed)
+    {
+        if (!compressed)
+        {
+            // 10-byte header: inner FF-FF-FF-FF + S2A_RULES starts immediately at byte 10 (frag0[0..4])
+            if (frag0.Length >= 5 &&
+                frag0[0] == 0xff && frag0[1] == 0xff && frag0[2] == 0xff && frag0[3] == 0xff &&
+                frag0[4] == ValveConstants.S2A_RULES)
+            {
+                return 0;
+            }
+
+            // 12-byte header: 2-byte PacketSize at frag0[0..1], inner FF-FF-FF-FF + S2A_RULES at frag0[2..6]
+            if (frag0.Length >= 7 &&
+                frag0[2] == 0xff && frag0[3] == 0xff && frag0[4] == 0xff && frag0[5] == 0xff &&
+                frag0[6] == ValveConstants.S2A_RULES)
+            {
+                return 2;
+            }
+
+            bool hasMinusOneAt0 = frag0.Length >= 4 && BitConverter.ToInt32(frag0, 0) == -1;
+            bool hasMinusOneAt2 = frag0.Length >= 6 && BitConverter.ToInt32(frag0, 2) == -1;
+            if (hasMinusOneAt2 && !hasMinusOneAt0)
+            {
+                return 2;
+            }
+            if (hasMinusOneAt0 && !hasMinusOneAt2)
+            {
+                return 0;
+            }
+        }
+        else
+        {
+            // Compressed payload starts with DecompressedSize (4B) + CRC32 (4B) + "BZh" (3B).
+            // 12-byte split header => 2B PacketSize + 8B compression header => "BZh" at frag0[10..12]
+            if (frag0.Length >= 13 &&
+                frag0[10] == (byte)'B' && frag0[11] == (byte)'Z' && frag0[12] == (byte)'h')
+            {
+                return 2;
+            }
+
+            // 10-byte split header => 8B compression header => "BZh" at frag0[8..10]
+            if (frag0.Length >= 11 &&
+                frag0[8] == (byte)'B' && frag0[9] == (byte)'Z' && frag0[10] == (byte)'h')
+            {
+                return 0;
+            }
+        }
+
+        // Fallback: L4D1 (500) and L4D2 (550) both use the 12-byte OrangeBox+ split header
+        if (_cachedInfo?.Ext != null &&
+            ((ushort)_cachedInfo.Ext.AppId == 500 || (ushort)_cachedInfo.Ext.AppId == 550))
+        {
+            return 2;
+        }
+
+        return _cachedInfo != null && _cachedInfo.IsPreOrangeBox() ? 0 : 2;
     }
 
     private static Dictionary<string, string> ProcessRules(byte[] data, bool compressed)
     {
         if (compressed)
         {
+            if (data.Length < 12)
+            {
+                throw new ServerQueryException("Compressed rules response too short");
+            }
+
             var reader = new PacketReader(data);
             uint decompressedSize = reader.ReadUInt32();
             uint expectedChecksum = reader.ReadUInt32();
@@ -473,11 +687,18 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
                 throw new ServerQueryException("Decompressed size too large");
             }
 
-            using var compressedStream = new MemoryStream(reader.RemainingBytes.ToArray());
-            using var bzipStream = new BZip2Stream(compressedStream, CompressionMode.Decompress, false);
-            using var decompressedStream = new MemoryStream((int)decompressedSize);
-            bzipStream.CopyTo(decompressedStream);
-            data = decompressedStream.ToArray();
+            try
+            {
+                using var compressedStream = new MemoryStream(reader.RemainingBytes.ToArray());
+                using var bzipStream = new BZip2Stream(compressedStream, CompressionMode.Decompress, false);
+                using var decompressedStream = new MemoryStream((int)decompressedSize);
+                bzipStream.CopyTo(decompressedStream);
+                data = decompressedStream.ToArray();
+            }
+            catch (Exception ex) when (ex is not ServerQueryException)
+            {
+                throw new ServerQueryException($"Failed to decompress rules: {ex.Message}");
+            }
 
             if ((uint)data.Length != decompressedSize)
             {
@@ -489,6 +710,11 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
             {
                 throw new ServerQueryException("Decompressed rules checksum mismatch");
             }
+        }
+
+        if (data.Length < 7)
+        {
+            throw new ServerQueryException("Rules response too short");
         }
 
         var rulesReader = new PacketReader(data);
@@ -524,15 +750,13 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
         return rules;
     }
 
-    private struct MultiPacketHeader
+    private struct RawMultiPacketFragment
     {
         public uint SequenceId { get; set; }
         public byte PacketNumber { get; set; }
         public byte TotalPackets { get; set; }
-        public ushort PacketSize { get; set; }
         public bool Compressed { get; set; }
-        public int HeaderSize { get; set; }
-        public byte[] Payload { get; set; }
+        public byte[] RawAfterBaseHeader { get; set; }
     }
 
     public void Close()

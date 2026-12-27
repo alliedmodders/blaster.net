@@ -152,6 +152,18 @@ public class ServerInfo
     /// </summary>
     public bool IsPreOrangeBox()
     {
-        return Ext == null || Protocol <= 7;
+        if (Ext == null)
+        {
+            return true;
+        }
+
+        // Left 4 Dead (500) reports Protocol == 7 (and modded L4D2 (550) servers may spoof Protocol == 7),
+        // but both use the 12-byte OrangeBox+ split-packet header with a uint16 PacketSize field.
+        if ((uint)Ext.AppId is 500 or 550)
+        {
+            return false;
+        }
+
+        return Protocol <= 7;
     }
 }
