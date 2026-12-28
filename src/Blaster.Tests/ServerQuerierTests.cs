@@ -15,6 +15,7 @@ namespace Blaster.Tests;
 /// </summary>
 public class ServerQuerierTests
 {
+    private static readonly byte[] Challenge = [0x11, 0x22, 0x33, 0x44];
     private static readonly byte[] PlayerReply = [0xff, 0xff, 0xff, 0xff, ValveConstants.S2A_PLAYER, 0];
 
     private static readonly Dictionary<string, string> Rules =
@@ -90,6 +91,15 @@ public class ServerQuerierTests
     }
 
     [Fact]
+    public void QueryRules_LateRepliesToEarlierQuery_AreIgnored()
+    {
+        using var server = new FakeServer(_ => [InfoReply(17, AppId.CSS), PlayerReply, RulesReply(Rules)]);
+        using var querier = server.CreateQuerier();
+
+        Assert.Equal(Rules, querier.QueryRules());
+    }
+
+    [Fact]
     public void QueryRules_UnsplitReplyLargerThanMtu_IsNotTruncated()
     {
         var rules = Enumerable.Range(0, 400).ToDictionary(i => $"sv_test_rule_{i}", i => $"value {i}");
@@ -97,6 +107,77 @@ public class ServerQuerierTests
         using var querier = server.CreateQuerier();
 
         Assert.Equal(rules, querier.QueryRules());
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(ValveConstants.MaxChallengeReplies)]
+    public void Queries_RepeatedChallenges_AreAllAnswered(int count)
+    {
+        int seen = 0;
+        using var server = new FakeServer(request =>
+        {
+            // Each challenge differs; only the one just issued is accepted.
+            bool answered = seen > 0 && request[^4..].SequenceEqual(ChallengeReply((byte)seen)[5..]);
+            Assert.True(seen == 0 || answered);
+            if (seen < count)
+            {
+                return [ChallengeReply((byte)++seen)];
+            }
+
+            seen = 0;
+            return [request[4] == ValveConstants.A2S_INFO ? InfoReply(17, AppId.CSS) : RulesReply(Rules)];
+        });
+        using var querier = server.CreateQuerier();
+
+        Assert.Equal("Test Server", querier.QueryInfo().Name);
+        Assert.Equal(Rules, querier.QueryRules());
+    }
+
+    [Fact]
+    public void Queries_EndlessChallenges_GiveUp()
+    {
+        using var server = new FakeServer(_ => [ChallengeReply(1)]);
+        using var querier = server.CreateQuerier();
+
+        Assert.Throws<ServerQueryException>(() => querier.QueryInfo());
+        Assert.Throws<ServerQueryException>(() => querier.QueryRules());
+    }
+
+    [Fact]
+    public void QueryInfo_PlayerReplyBeforeInfo_IsIgnored()
+    {
+        using var server = new FakeServer(_ => [PlayerReply, InfoReply(48, AppId.CS)]);
+        using var querier = server.CreateQuerier();
+
+        Assert.Equal("Test Server", querier.QueryInfo().Name);
+    }
+
+    [Fact]
+    public void QueryInfo_RefusalMessage_IsReported()
+    {
+        byte[] ban = [0xff, 0xff, 0xff, 0xff, ValveConstants.A2A_PRINT, .. "You have been banned from this server.\n\0"u8];
+        using var server = new FakeServer(_ => [ban]);
+        using var querier = server.CreateQuerier();
+
+        var ex = Assert.Throws<ServerQueryException>(() => querier.QueryInfo());
+        Assert.EndsWith("You have been banned from this server.", ex.Message);
+    }
+
+    [Fact]
+    public void QueryInfo_IgnoredDatagrams_DoNotExtendTimeout()
+    {
+        using var server = new FakeServer(_ => Enumerable.Range(0, 20).Select(_ =>
+        {
+            Thread.Sleep(100);
+            return PlayerReply;
+        }));
+        using var querier = server.CreateQuerier(TimeSpan.FromMilliseconds(300));
+
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Throws<TimeoutException>(() => querier.QueryInfo());
+        Assert.True(elapsed.ElapsedMilliseconds < 1500, $"took {elapsed.ElapsedMilliseconds}ms");
     }
 
     [Theory]
@@ -111,6 +192,9 @@ public class ServerQuerierTests
 
         Assert.Throws<ServerQueryException>(() => querier.QueryRules());
     }
+
+    private static byte[] ChallengeReply(byte seed) =>
+        [0xff, 0xff, 0xff, 0xff, ValveConstants.S2C_CHALLENGE, .. Challenge.Select(b => (byte)(b + seed))];
 
     private static byte[] InfoReply(byte protocol, AppId appId)
     {

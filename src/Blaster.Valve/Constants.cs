@@ -9,6 +9,10 @@ public static class ValveConstants
     // server with a dedicated query port sends the whole reply as one datagram of any size.
     public const int MaxPacketSize = 65535;
 
+    // How many S2C_CHALLENGE replies to answer for one query. A challenge can be reissued at any time (it
+    // rotates, and filtering proxies add their own); live servers have been seen sending four in a row.
+    public const int MaxChallengeReplies = 10;
+
     // OOB request packet types
     public const byte A2S_INFO = 0x54;
     public const byte A2S_RULES = 0x56;
@@ -21,6 +25,9 @@ public static class ValveConstants
     public const byte S2C_CHALLENGE = 0x41;
     public const byte S2A_PLAYER = 0x44;
     public const byte S2A_RULES = 0x45;
+
+    // Free-form text, sent instead of a reply when the server refuses us (e.g. a ban notice)
+    public const byte A2A_PRINT = 0x6c;
 
     // Steam's limit per query
     public const uint MaxServersPerQuery = 10000;

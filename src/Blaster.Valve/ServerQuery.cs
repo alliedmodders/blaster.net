@@ -13,7 +13,6 @@ namespace Blaster.Valve;
 public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
 {
     private readonly UdpSocket _socket = new(hostAndPort, timeout);
-    private readonly TimeSpan _timeout = timeout;
     private ServerInfo? _cachedInfo;
 
     private const int SinglePacketHeader = -1;
@@ -29,78 +28,72 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
             Address = _socket.RemoteAddr
         };
 
-        try
-        {
-            QueryInfoInternal(info);
-        }
-        catch (ServerQueryException ex) when (ex.Message == "mistaken reply")
-        {
-            // Half-Life 1 servers often reply with A2S_PLAYERS then newer A2S_INFO
-            // Check for better responses with a short timeout
-            try
-            {
-                CheckBadA2SInfo(info);
-            }
-            catch
-            {
-                // If that fails too, re-throw original error
-                throw;
-            }
-        }
+        ParseA2SInfoReply(info, QueryInfoInternal());
 
         _cachedInfo = info;
         return info;
     }
 
-    private void QueryInfoInternal(ServerInfo info)
+    private byte[] QueryInfoInternal()
     {
         var packet = new PacketBuilder();
         packet.WriteBytes([0xff, 0xff, 0xff, 0xff, ValveConstants.A2S_INFO]);
         packet.WriteCString("Source Engine Query");
-        _socket.Send(packet.GetBytes());
+        byte[] request = packet.GetBytes();
 
-        byte[] response = _socket.Recv();
+        // Unlike A2S_RULES, the first request carries no challenge field at all.
+        return Exchange(request, request, IsInfoReply);
 
-        // Check if we got a challenge response
-        if (response.Length > 4 && response[4] == ValveConstants.S2C_CHALLENGE)
-        {
-            // Re-send with challenge
-            var challengePacket = new PacketBuilder();
-            challengePacket.WriteBytes([0xff, 0xff, 0xff, 0xff, ValveConstants.A2S_INFO]);
-            challengePacket.WriteCString("Source Engine Query");
-            challengePacket.WriteBytes([response[5], response[6], response[7], response[8]]);
-            _socket.Send(challengePacket.GetBytes());
-
-            response = _socket.Recv();
-        }
-
-        ParseA2SInfoReply(info, response);
+        static bool IsInfoReply(byte[] data) =>
+            GetReplyType(data) is ValveConstants.S2A_INFO_SOURCE or ValveConstants.S2A_INFO_GOLDSRC;
     }
 
-    private void CheckBadA2SInfo(ServerInfo info)
+    /// <summary>
+    /// Sends a request and returns the first datagram accepted by <paramref name="isReply"/>.
+    /// </summary>
+    /// <remarks>
+    /// Every challenge is answered by resending the request with that challenge appended. Anything else is
+    /// ignored: it may be a late reply to an earlier query on this socket, and some Half-Life 1 servers
+    /// volunteer a player list ahead of their info reply.
+    /// </remarks>
+    private byte[] Exchange(byte[] firstRequest, byte[] requestPrefix, Func<byte[], bool> isReply)
     {
-        var oldTimeout = _timeout;
-        _socket.SetTimeout(TimeSpan.FromMilliseconds(250));
-        try
-        {
-            byte[] data1 = _socket.Recv();
-            byte[] data2 = _socket.Recv();
+        _socket.Send(firstRequest);
+        long deadline = _socket.StartDeadline();
+        int challenges = 0;
 
-            // Try to parse either as A2S_INFO
-            try
+        while (true)
+        {
+            byte[] data = _socket.Recv(deadline);
+            if (isReply(data))
             {
-                ParseA2SInfoReply(info, data1);
-                return;
+                return data;
             }
-            catch { }
 
-            ParseA2SInfoReply(info, data2);
-        }
-        finally
-        {
-            _socket.SetTimeout(oldTimeout);
+            switch (GetReplyType(data))
+            {
+                case ValveConstants.S2C_CHALLENGE when data.Length >= 9:
+                    if (++challenges > ValveConstants.MaxChallengeReplies)
+                    {
+                        throw new ServerQueryException("Server kept reissuing challenges");
+                    }
+
+                    _socket.Send([.. requestPrefix, .. data.AsSpan(5, 4)]);
+                    deadline = _socket.StartDeadline();
+                    break;
+
+                case ValveConstants.A2A_PRINT:
+                    string message = System.Text.Encoding.UTF8.GetString(data, 5, data.Length - 5).Trim('\0', '\r', '\n', ' ');
+                    throw new ServerQueryException($"Server refused query: {message}");
+            }
         }
     }
+
+    /// <summary>
+    /// Gets the type byte of an unsplit reply, or null if the datagram isn't one.
+    /// </summary>
+    private static byte? GetReplyType(byte[] data) =>
+        data.Length >= 5 && BitConverter.ToInt32(data, 0) == SinglePacketHeader ? data[4] : null;
 
     private static void ParseA2SInfoReply(ServerInfo info, byte[] data)
     {
@@ -115,8 +108,6 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
 
         switch (info.InfoVersion)
         {
-            case ValveConstants.S2A_PLAYER:
-                throw new ServerQueryException("mistaken reply");
             case ValveConstants.S2A_INFO_SOURCE:
                 ParseNewInfo(reader, info);
                 break;
@@ -273,7 +264,8 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
     /// </summary>
     public Dictionary<string, string> QueryRules()
     {
-        byte[] data = QueryRulesInternal();
+        byte[] prefix = [0xff, 0xff, 0xff, 0xff, ValveConstants.A2S_RULES];
+        byte[] data = Exchange([.. prefix, 0xff, 0xff, 0xff, 0xff], prefix, IsRulesReply);
 
         if (!IsSplitPacket(data))
         {
@@ -282,84 +274,9 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
 
         var (payload, compressed) = ReceiveSplitReply(data);
         return ProcessRules(payload, compressed);
-    }
 
-    private byte[] QueryRulesInternal()
-    {
-        // Try to get a successful challenge, with up to 3 rechallenges
-        byte[] data = QueryRulesWithChallenge();
-
-        for (int i = 0; i < 3; i++)
-        {
-            try
-            {
-                return data;
-            }
-            catch (ServerQueryException ex) when (ex.Message == "confused challenge")
-            {
-                data = QueryRulesWithChallenge();
-            }
-        }
-
-        return data;
-    }
-
-    private byte[] QueryRulesWithChallenge()
-    {
-        var query = new byte[]
-        {
-            0xff, 0xff, 0xff, 0xff,
-            ValveConstants.A2S_RULES,
-            0xff, 0xff, 0xff, 0xff
-        };
-
-        _socket.Send(query);
-        byte[] data = _socket.Recv();
-
-        // Sanity check the header
-        int header = BitConverter.ToInt32(data, 0);
-        if (header == -2)
-        {
-            return data; // Immediate rules reply
-        }
-
-        if (header != -1)
-        {
-            throw new ServerQueryException($"Bad packet header: {header}");
-        }
-
-        if (data.Length < 5)
-        {
-            throw new ServerQueryException("Rules response too short");
-        }
-
-        // Check for challenge byte
-        switch (data[4])
-        {
-            case ValveConstants.S2A_RULES:
-                // Immediate rules response
-                return data;
-            case ValveConstants.S2A_INFO_SOURCE:
-            case ValveConstants.S2A_PLAYER:
-                // Wrong reply type - retry
-                throw new ServerQueryException("confused challenge");
-            case ValveConstants.S2C_CHALLENGE:
-                // Ok, continue with challenge
-                break;
-            default:
-                throw new ServerQueryException($"Bad challenge response: {data[4]}");
-        }
-
-        // Send rules query with challenge
-        var challengeReply = new byte[]
-        {
-            0xff, 0xff, 0xff, 0xff,
-            ValveConstants.A2S_RULES,
-            data[5], data[6], data[7], data[8]
-        };
-
-        _socket.Send(challengeReply);
-        return _socket.Recv();
+        static bool IsRulesReply(byte[] data) =>
+            IsSplitPacket(data) || GetReplyType(data) == ValveConstants.S2A_RULES;
     }
 
     private static bool IsSplitPacket(byte[] data) =>
