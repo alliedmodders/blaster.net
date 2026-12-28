@@ -196,7 +196,7 @@ public class ServerQuerierTests
     private static byte[] ChallengeReply(byte seed) =>
         [0xff, 0xff, 0xff, 0xff, ValveConstants.S2C_CHALLENGE, .. Challenge.Select(b => (byte)(b + seed))];
 
-    private static byte[] InfoReply(byte protocol, AppId appId)
+    internal static byte[] InfoReply(byte protocol, AppId appId)
     {
         var packet = new PacketBuilder();
         packet.WriteInt32(-1);
@@ -212,7 +212,7 @@ public class ServerQuerierTests
         return packet.GetBytes();
     }
 
-    private static byte[] RulesReply(Dictionary<string, string> rules)
+    internal static byte[] RulesReply(Dictionary<string, string> rules)
     {
         var packet = new PacketBuilder();
         packet.WriteInt32(-1);
@@ -272,7 +272,7 @@ public class ServerQuerierTests
     /// <summary>
     /// Answers each request with whatever datagrams the script returns, in order.
     /// </summary>
-    private sealed class FakeServer : IDisposable
+    internal sealed class FakeServer : IDisposable
     {
         private readonly UdpClient _socket = new(new IPEndPoint(IPAddress.Loopback, 0));
         private readonly Func<byte[], IEnumerable<byte[]>> _respond;
@@ -283,8 +283,10 @@ public class ServerQuerierTests
             new Thread(Run) { IsBackground = true }.Start();
         }
 
+        public IPEndPoint EndPoint => (IPEndPoint)_socket.Client.LocalEndPoint!;
+
         public ServerQuerier CreateQuerier(TimeSpan? timeout = null) =>
-            new(_socket.Client.LocalEndPoint!.ToString()!, timeout ?? TimeSpan.FromSeconds(3));
+            new(EndPoint.ToString(), timeout ?? TimeSpan.FromSeconds(3));
 
         private void Run()
         {

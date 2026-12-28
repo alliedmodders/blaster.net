@@ -32,6 +32,7 @@
     <ProjectReference Include="..\Blaster.Valve\Blaster.Valve.csproj" />
     <ProjectReference Include="..\Blaster.Batch\Blaster.Batch.csproj" />
     <ProjectReference Include="..\Blaster.CLI\Blaster.CLI.csproj" />
+    <ProjectReference Include="..\Blaster.AmStats\Blaster.AmStats.csproj" />
   </ItemGroup>
 
 </Project>

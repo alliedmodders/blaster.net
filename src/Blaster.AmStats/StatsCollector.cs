@@ -292,23 +292,11 @@ public class StatsCollector
     {
         try
         {
-            using (var querier = new ServerQuerier(item.Server, _timeout))
+            liveServers.Add(QueryServer(item.Entry, _timeout));
+
+            lock (_globalStats!)
             {
-                var info = querier.QueryInfo();
-
-                // Trust the GMS player/bot/max-player counts over the server's own A2S_INFO reply.
-                item.Entry.ApplyAuthoritativeCounts(info);
-
-                // Query rules
-                var rules = querier.QueryRules();
-
-                var server = new Server { Info = info, Rules = rules };
-                liveServers.Add(server);
-
-                lock (_globalStats!)
-                {
-                    _globalStats.AliveCount++;
-                }
+                _globalStats.AliveCount++;
             }
         }
         catch
@@ -320,6 +308,30 @@ public class StatsCollector
         }
 
         progress.Increment();
+    }
+
+    /// <summary>
+    /// Queries a server's info and rules. Throws if the server doesn't answer the info query.
+    /// </summary>
+    internal static Server QueryServer(MasterServerEntry entry, TimeSpan timeout)
+    {
+        using var querier = new ServerQuerier(entry.EndPoint.ToString(), timeout);
+        var server = new Server { Info = querier.QueryInfo() };
+
+        // Trust the GMS player/bot/max-player counts over the server's own A2S_INFO reply.
+        entry.ApplyAuthoritativeCounts(server.Info);
+
+        try
+        {
+            server.Rules = querier.QueryRules();
+        }
+        catch
+        {
+            // Many live servers don't answer rules queries: some have none to report, others disable or
+            // filter them. They still count as servers, just without any addon data.
+        }
+
+        return server;
     }
 
     /// <summary>
@@ -342,8 +354,17 @@ public class StatsCollector
                     // Trust the GMS player/bot counts over the relayed ping reply.
                     fake.ApplyAuthoritativeCounts(info);
 
-                    var rules = await master.QueryFakeServerRulesAsync(fake) ?? new Dictionary<string, string>();
-                    liveServers.Add(new Server { Info = info, Rules = rules });
+                    var server = new Server { Info = info };
+                    try
+                    {
+                        server.Rules = await master.QueryFakeServerRulesAsync(fake) ?? server.Rules;
+                    }
+                    catch
+                    {
+                        // As with direct servers, missing rules don't make the server dead.
+                    }
+
+                    liveServers.Add(server);
                     lock (_globalStats!) { _globalStats.AliveCount++; }
                 }
             }

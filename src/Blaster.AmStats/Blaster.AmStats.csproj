@@ -1,6 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Blaster.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Blaster.Valve\Blaster.Valve.csproj" />
     <ProjectReference Include="..\Blaster.Batch\Blaster.Batch.csproj" />
   </ItemGroup>
