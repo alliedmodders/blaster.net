@@ -42,8 +42,16 @@ public class CliServerQuerier
         _loggerFactory = loggerFactory;
     }
 
+    // Lets tests substitute a simulated master server.
+    internal Func<MasterServerQuerier>? MasterQuerierFactory { get; init; }
+
     private MasterServerQuerier CreateMasterQuerier()
     {
+        if (MasterQuerierFactory != null)
+        {
+            return MasterQuerierFactory();
+        }
+
         var logger = _loggerFactory.CreateLogger<MasterServerQuerier>();
         var querier = _transport == MasterServerTransport.WebApi
             ? MasterServerQuerier.CreateWebApi(_webApiKey!, logger)
@@ -62,9 +70,10 @@ public class CliServerQuerier
 
         try
         {
-            // Keyed by endpoint so the GMS-reported player/bot counts travel with each server into the
-            // A2S pass, where they override the server's own (more easily spoofable) counts.
-            var masterServers = new Dictionary<string, MasterServerEntry>();
+            // Keyed by endpoint so the app ID it was listed under and the GMS-reported player/bot counts
+            // travel with each server into the A2S pass. The latter override the server's own (more easily
+            // spoofable) counts.
+            var masterServers = new Dictionary<string, ServerQueryItem>();
             var fakeIpServers = new List<FakeIpServer>();
 
             // One querier kept alive for the whole run so fake-IP servers can be queried after the
@@ -82,7 +91,13 @@ public class CliServerQuerier
                     {
                         foreach (var server in servers)
                         {
-                            masterServers[server.EndPoint.ToString()] = server;
+                            masterServers[server.EndPoint.ToString()] = new ServerQueryItem
+                            {
+                                Entry = server,
+                                AppId = appId,
+                                SkipInfo = skipInfo,
+                                SkipRules = skipRules
+                            };
                         }
                         return Task.CompletedTask;
                     });
@@ -119,11 +134,10 @@ public class CliServerQuerier
                     return;
                 }
 
-                var serverList = masterServers.Values.ToList();
-                var batch = new ServerBatch(serverList, appIds, skipInfo, skipRules);
+                var batch = new ServerBatch(masterServers.Values);
 
                 // Report progress so the (otherwise silent) A2S pass doesn't look hung.
-                var progress = new ProgressLogger(_loggerFactory.CreateLogger<CliServerQuerier>(), serverList.Count);
+                var progress = new ProgressLogger(_loggerFactory.CreateLogger<CliServerQuerier>(), batch.Count);
 
                 var processor = new BatchProcessor(item =>
                 {
@@ -219,7 +233,7 @@ public class CliServerQuerier
         }
     }
 
-    private void PruneSpamHosts(Dictionary<string, MasterServerEntry> servers, IReadOnlyCollection<IPAddress> spamHosts)
+    private void PruneSpamHosts(Dictionary<string, ServerQueryItem> servers, IReadOnlyCollection<IPAddress> spamHosts)
     {
         if (spamHosts.Count == 0)
         {
@@ -227,7 +241,7 @@ public class CliServerQuerier
         }
 
         var spam = spamHosts as ISet<IPAddress> ?? spamHosts.ToHashSet();
-        var doomed = servers.Where(kv => spam.Contains(kv.Value.EndPoint.Address)).Select(kv => kv.Key).ToList();
+        var doomed = servers.Where(kv => spam.Contains(kv.Value.Entry.EndPoint.Address)).Select(kv => kv.Key).ToList();
         foreach (var key in doomed)
         {
             servers.Remove(key);
@@ -327,23 +341,9 @@ public class ServerBatch : IBatch
 {
     private readonly List<ServerQueryItem> _items;
 
-    public ServerBatch(IEnumerable<MasterServerEntry> servers, int[] appIds, bool skipInfo, bool skipRules)
+    public ServerBatch(IEnumerable<ServerQueryItem> items)
     {
-        _items = new List<ServerQueryItem>();
-
-        foreach (var server in servers)
-        {
-            foreach (var appId in appIds)
-            {
-                _items.Add(new ServerQueryItem
-                {
-                    Entry = server,
-                    AppId = appId,
-                    SkipInfo = skipInfo,
-                    SkipRules = skipRules
-                });
-            }
-        }
+        _items = items.ToList();
     }
 
     public object Item(int index) => _items[index];
