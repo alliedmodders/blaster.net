@@ -138,7 +138,9 @@ public class ServerInfo
             return GameEngine.Goldsrc;
         }
 
-        if ((uint)Ext.AppId < 80)
+        // GoldSrc games own every app id below 200; Steam itself draws the line there when it picks the
+        // protocol version to report.
+        if ((uint)Ext.AppId < 200)
         {
             return GameEngine.Goldsrc;
         }

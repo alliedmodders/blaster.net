@@ -301,7 +301,19 @@ public class TypeTests
     }
 
     [Fact]
-    public void ServerInfoDetermineGameEngine_SourceWhenExtAppIdGreaterThan80()
+    public void ServerInfoDetermineGameEngine_GoldsrcForConditionZero()
+    {
+        var info = new Blaster.Valve.ServerInfo
+        {
+            InfoVersion = Blaster.Valve.ValveConstants.S2A_INFO_SOURCE,
+            Ext = new Blaster.Valve.ExtendedInfo { AppId = Blaster.Valve.AppId.CS_CZ }
+        };
+
+        Assert.Equal(Blaster.Valve.GameEngine.Goldsrc, info.DetermineGameEngine());
+    }
+
+    [Fact]
+    public void ServerInfoDetermineGameEngine_SourceForSourceAppId()
     {
         var info = new Blaster.Valve.ServerInfo 
         { 
