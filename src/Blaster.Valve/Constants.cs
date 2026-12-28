@@ -5,7 +5,9 @@ namespace Blaster.Valve;
 
 public static class ValveConstants
 {
-    public const int MaxPacketSize = 1400;
+    // Largest datagram we accept. Replies sent through a game's own socket are split to fit an MTU, but a
+    // server with a dedicated query port sends the whole reply as one datagram of any size.
+    public const int MaxPacketSize = 65535;
 
     // OOB request packet types
     public const byte A2S_INFO = 0x54;
