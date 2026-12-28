@@ -269,23 +269,4 @@ public class ServerQueryIntegrationTests : IClassFixture<A2SServerFixture>
             Assert.True(info.Ext.AppId >= (AppId)80, "Source games have AppId >= 80");
         }
     }
-
-    [Trait("Category", "Integration")]
-    [Fact(Skip = "Requires a running pre-OrangeBox Source server. Unskip to validate IsPreOrangeBox protocol behavior.")]
-    public void QueryInfo_PreOrangeBoxCandidate_WithModernProtocol_IsNotPreOrangeBox()
-    {
-        using var querier = new ServerQuerier(TestServerAddress, TimeSpan.FromMilliseconds(TestTimeout));
-        var info = querier.QueryInfo();
-
-        Assert.NotNull(info);
-        Assert.Equal(GameEngine.Source, info.DetermineGameEngine());
-        Assert.NotNull(info.Ext);
-
-        // Some historical pre-OrangeBox app IDs now run modern protocol behavior.
-        // For those, protocol > 7 should indicate non-pre-OrangeBox handling.
-        if (info.Protocol > 7)
-        {
-            Assert.False(info.IsPreOrangeBox());
-        }
-    }
 }

@@ -135,11 +135,30 @@ public class UdpSocket : IDisposable
     /// <summary>
     /// Receives data synchronously.
     /// </summary>
-    public byte[] Recv()
+    public byte[] Recv() => Recv(StartDeadline());
+
+    /// <summary>
+    /// Returns the point in time at which an operation starting now times out.
+    /// </summary>
+    public long StartDeadline() => Environment.TickCount64 + (long)_timeout.TotalMilliseconds;
+
+    /// <summary>
+    /// Receives data synchronously, giving up at <paramref name="deadline"/> (see
+    /// <see cref="StartDeadline"/>). Lets a caller discard datagrams without extending its timeout.
+    /// </summary>
+    public byte[] Recv(long deadline)
     {
         try
         {
-            _client.Client.ReceiveTimeout = (int)_timeout.TotalMilliseconds;
+            // Checked here as well as by the socket, which returns queued data however late it is (and
+            // takes a timeout of zero to mean "wait forever").
+            long remaining = deadline - Environment.TickCount64;
+            if (remaining <= 0)
+            {
+                throw new TimeoutException($"Socket operation timed out after {_timeout.TotalSeconds} seconds");
+            }
+
+            _client.Client.ReceiveTimeout = (int)remaining;
             int bytesRead = _client.Client.Receive(_receiveBuffer, 0, ValveConstants.MaxPacketSize, SocketFlags.None);
             byte[] result = new byte[bytesRead];
             Array.Copy(_receiveBuffer, result, bytesRead);

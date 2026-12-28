@@ -16,6 +16,9 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
     private readonly TimeSpan _timeout = timeout;
     private ServerInfo? _cachedInfo;
 
+    private const int SinglePacketHeader = -1;
+    private const int SplitPacketHeader = -2;
+
     /// <summary>
     /// Queries the server for info using A2S_INFO.
     /// </summary>
@@ -272,15 +275,13 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
     {
         byte[] data = QueryRulesInternal();
 
-        // Check packet header type
-        int header = BitConverter.ToInt32(data, 0);
-
-        return header switch
+        if (!IsSplitPacket(data))
         {
-            -1 => ProcessRules(data, compressed: false),
-            -2 => ProcessMultiPacketRules(data),
-            _ => throw new ServerQueryException("Bad packet header in rules response")
-        };
+            return ProcessRules(data, compressed: false);
+        }
+
+        var (payload, compressed) = ReceiveSplitReply(data);
+        return ProcessRules(payload, compressed);
     }
 
     private byte[] QueryRulesInternal()
@@ -361,103 +362,120 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
         return _socket.Recv();
     }
 
-    private Dictionary<string, string> ProcessMultiPacketRules(byte[] data)
-    {
-        var (fullData, compressed) = WaitForMultiPacketReply(data);
-        return ProcessRules(fullData, compressed);
-    }
+    private static bool IsSplitPacket(byte[] data) =>
+        data.Length >= 4 && BitConverter.ToInt32(data, 0) == SplitPacketHeader;
 
-    private (byte[], bool) WaitForMultiPacketReply(byte[] data)
+    /// <summary>
+    /// Collects the remaining fragments of a split reply and joins their payloads.
+    /// </summary>
+    private (byte[] Payload, bool Compressed) ReceiveSplitReply(byte[] first)
     {
-        if (_cachedInfo == null)
+        bool goldSrc = IsGoldSrcSplit(first);
+        if (!TryReadFragment(first, goldSrc, out var fragment))
         {
-            throw new ServerQueryException("Must query A2S_INFO first");
+            throw new ServerQueryException("Bad split packet header");
         }
 
-        var header = DecodeMultiPacketHeader(_cachedInfo, data);
-        var packets = new MultiPacketHeader?[header.TotalPackets];
+        uint sequenceId = fragment.SequenceId;
+        var fragments = new byte[]?[fragment.Total];
         int received = 0;
-        int fullSize = 0;
+        long deadline = _socket.StartDeadline();
 
         while (true)
         {
-            if (header.PacketNumber >= packets.Length)
+            // Fragments can arrive duplicated, or be left over from another reply.
+            if (fragment.SequenceId == sequenceId && fragment.Total == fragments.Length && fragments[fragment.Number] == null)
             {
-                throw new ServerQueryException("Packet number out of sequence");
-            }
-
-            if (packets[header.PacketNumber] != null)
-            {
-                throw new ServerQueryException("Duplicate packet");
-            }
-
-            packets[header.PacketNumber] = header;
-            fullSize += header.Payload.Length;
-            received++;
-
-            if (received == packets.Length)
-            {
-                break;
-            }
-
-            byte[] nextData = _socket.Recv();
-            header = DecodeMultiPacketHeader(_cachedInfo, nextData);
-        }
-
-        byte[] payload = new byte[fullSize];
-        int cursor = 0;
-        foreach (var pkt in packets)
-        {
-            if (pkt == null) continue;
-            Array.Copy(pkt.Value.Payload, 0, payload, cursor, pkt.Value.Payload.Length);
-            cursor += pkt.Value.Payload.Length;
-        }
-
-        return (payload, packets[0]?.Compressed ?? false);
-    }
-
-    private static MultiPacketHeader DecodeMultiPacketHeader(ServerInfo info, byte[] data)
-    {
-        var reader = new PacketReader(data);
-        int header = reader.ReadInt32();
-
-        if (header != -2)
-        {
-            throw new ServerQueryException("Bad packet header");
-        }
-
-        var multiHeader = new MultiPacketHeader
-        {
-            SequenceId = reader.ReadUInt32()
-        };
-
-        switch (info.DetermineGameEngine())
-        {
-            case GameEngine.Goldsrc:
-                byte pkt = reader.ReadUInt8();
-                multiHeader.PacketNumber = (byte)((pkt >> 4) & 0xf);
-                multiHeader.TotalPackets = (byte)(pkt & 0xf);
-                break;
-
-            case GameEngine.Source:
-                multiHeader.Compressed = (multiHeader.SequenceId & 0x80000000) != 0;
-                multiHeader.TotalPackets = reader.ReadUInt8();
-                multiHeader.PacketNumber = reader.ReadUInt8();
-                if (!info.IsPreOrangeBox())
+                fragments[fragment.Number] = fragment.Datagram;
+                if (++received == fragments.Length)
                 {
-                    multiHeader.PacketSize = reader.ReadUInt16();
+                    break;
                 }
-                break;
+            }
 
-            default:
-                throw new ServerQueryException("Unknown game engine");
+            byte[] data;
+            do
+            {
+                data = _socket.Recv(deadline);
+            }
+            while (!TryReadFragment(data, goldSrc, out fragment));
         }
 
-        multiHeader.HeaderSize = reader.Position;
-        multiHeader.Payload = reader.RemainingBytes.ToArray();
+        var (headerSize, compressed) = goldSrc
+            ? (GoldSrcSplitHeaderSize, false)
+            : DetectSourceSplitLayout(fragments[0]!, sequenceId);
 
-        return multiHeader;
+        using var payload = new MemoryStream();
+        foreach (var datagram in fragments)
+        {
+            if (datagram!.Length < headerSize)
+            {
+                throw new ServerQueryException("Split packet too short");
+            }
+            payload.Write(datagram.AsSpan(headerSize));
+        }
+
+        return (payload.ToArray(), compressed);
     }
+
+    // Split headers begin with int32 -2 and a uint32 sequence id, then:
+    //   GoldSrc:           one byte, fragment number in the high nibble and total in the low
+    //   Source:            uint8 total, uint8 number
+    //   Source (OrangeBox+): uint8 total, uint8 number, uint16 split size
+    private const int GoldSrcSplitHeaderSize = 9;
+    private const int OldSourceSplitHeaderSize = 10;
+    private const int SourceSplitHeaderSize = 12;
+
+    private bool IsGoldSrcSplit(byte[] data) => _cachedInfo != null
+        ? _cachedInfo.DetermineGameEngine() == GameEngine.Goldsrc
+        : HasReplyAt(data, GoldSrcSplitHeaderSize);
+
+    private static bool TryReadFragment(byte[] data, bool goldSrc, out SplitFragment fragment)
+    {
+        fragment = default;
+        if (!IsSplitPacket(data) || data.Length < (goldSrc ? GoldSrcSplitHeaderSize : OldSourceSplitHeaderSize))
+        {
+            return false;
+        }
+
+        uint sequenceId = BitConverter.ToUInt32(data, 4);
+        fragment = goldSrc
+            ? new SplitFragment(sequenceId, Number: data[8] >> 4, Total: data[8] & 0xf, data)
+            : new SplitFragment(sequenceId, Number: data[9], Total: data[8], data);
+        return fragment.Number < fragment.Total;
+    }
+
+    /// <summary>
+    /// Works out which of the two Source split headers a server uses from the first fragment.
+    /// </summary>
+    /// <remarks>
+    /// Nothing in A2S_INFO identifies this. The split header is written by the game engine, whereas the
+    /// info reply normally comes from the Steam library, which reports the same protocol version for every
+    /// Source game; and servers that do report an old version commonly use the newer header.
+    /// </remarks>
+    private static (int HeaderSize, bool Compressed) DetectSourceSplitLayout(byte[] first, uint sequenceId)
+    {
+        if (HasReplyAt(first, OldSourceSplitHeaderSize))
+        {
+            return (OldSourceSplitHeaderSize, false);
+        }
+
+        if (HasReplyAt(first, SourceSplitHeaderSize))
+        {
+            return (SourceSplitHeaderSize, false);
+        }
+
+        // Only engines with the older header compress split replies, flagged by the top bit of the id.
+        if ((sequenceId & 0x80000000) != 0)
+        {
+            return (OldSourceSplitHeaderSize, true);
+        }
+
+        throw new ServerQueryException("Unrecognized split packet header");
+    }
+
+    private static bool HasReplyAt(byte[] data, int offset) =>
+        data.Length >= offset + 4 && BitConverter.ToInt32(data, offset) == SinglePacketHeader;
 
     private static Dictionary<string, string> ProcessRules(byte[] data, bool compressed)
     {
@@ -524,16 +542,7 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
         return rules;
     }
 
-    private struct MultiPacketHeader
-    {
-        public uint SequenceId { get; set; }
-        public byte PacketNumber { get; set; }
-        public byte TotalPackets { get; set; }
-        public ushort PacketSize { get; set; }
-        public bool Compressed { get; set; }
-        public int HeaderSize { get; set; }
-        public byte[] Payload { get; set; }
-    }
+    private readonly record struct SplitFragment(uint SequenceId, int Number, int Total, byte[] Datagram);
 
     public void Close()
     {

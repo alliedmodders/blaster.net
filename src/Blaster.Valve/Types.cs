@@ -147,13 +147,4 @@ public class ServerInfo
 
         return GameEngine.Source;
     }
-
-    /// <summary>
-    /// Determines whether or not a Source server is pre-orangebox. This should
-    /// not be called on non-Source servers.
-    /// </summary>
-    public bool IsPreOrangeBox()
-    {
-        return Ext == null || Protocol <= 7;
-    }
 }
