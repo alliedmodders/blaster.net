@@ -2,7 +2,6 @@
 // Blaster (C) Copyright 2014 AlliedModders LLC
 
 using Blaster.Valve;
-using Xunit.Abstractions;
 
 namespace Blaster.Tests;
 

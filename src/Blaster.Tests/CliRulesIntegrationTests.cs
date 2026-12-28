@@ -4,7 +4,6 @@
 using Blaster.CLI;
 using Blaster.Valve;
 using Microsoft.Extensions.Logging.Abstractions;
-using Xunit.Abstractions;
 
 namespace Blaster.Tests;
 

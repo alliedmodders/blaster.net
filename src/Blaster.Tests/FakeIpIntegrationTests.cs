@@ -8,7 +8,6 @@ using System.Threading.Tasks;
 using Blaster.Valve;
 using SteamKit2.Internal;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace Blaster.Tests;
 

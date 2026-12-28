@@ -16,7 +16,7 @@ public sealed class A2SServerFixture : IAsyncLifetime
 {
     public string ServerAddress { get; private set; } = "";
 
-    public async Task InitializeAsync()
+    public async ValueTask InitializeAsync()
     {
         var configured = Environment.GetEnvironmentVariable("BLASTER_TEST_SERVER_ADDRESS");
         if (!string.IsNullOrWhiteSpace(configured))
@@ -56,7 +56,7 @@ public sealed class A2SServerFixture : IAsyncLifetime
         }
     }
 
-    public Task DisposeAsync() => Task.CompletedTask;
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
     private static bool IsFakeIp(IPAddress address)
     {
