@@ -172,10 +172,10 @@ public class ServerQueryIntegrationTests : IClassFixture<A2SServerFixture>
     [Fact]
     public void QueryInfo_InvalidServer_ThrowsException()
     {
-        // Arrange
+        // Arrange - nothing listens here, so the host rejects the query outright
         using var querier = new ServerQuerier("127.0.0.1:1", TimeSpan.FromMilliseconds(500));
         // Act & Assert
-        Assert.Throws<ServerQueryException>(() => querier.QueryInfo());
+        Assert.Throws<System.Net.Sockets.SocketException>(() => querier.QueryInfo());
     }
 
     [Trait("Category", "Integration")]
@@ -247,7 +247,7 @@ public class ServerQueryIntegrationTests : IClassFixture<A2SServerFixture>
         // regardless of how fast the resolved live server is.
         using var querier = new ServerQuerier("192.0.2.1:27015", TimeSpan.FromMilliseconds(50));
         // Act & Assert - should timeout before getting response
-        Assert.Throws<ServerQueryException>(() => querier.QueryInfo());
+        Assert.Throws<TimeoutException>(() => querier.QueryInfo());
     }
 
     [Trait("Category", "Integration")]
