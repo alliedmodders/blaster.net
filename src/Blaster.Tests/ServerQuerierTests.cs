@@ -229,7 +229,7 @@ public class ServerQuerierTests
     private static byte[] Compress(byte[] data)
     {
         using var compressed = new MemoryStream();
-        using (var bzip = new BZip2Stream(compressed, CompressionMode.Compress, false))
+        using (var bzip = BZip2Stream.Create(compressed, CompressionMode.Compress, false))
         {
             bzip.Write(data);
         }

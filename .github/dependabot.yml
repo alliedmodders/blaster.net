@@ -6,6 +6,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    ignore:
+      # Published by mistake and deprecated; the current releases are 0.x.
+      - dependency-name: SharpCompress
+        versions: ["1.0.0"]
     groups:
       minor-and-patch:
         update-types:

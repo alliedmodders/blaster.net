@@ -409,7 +409,7 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
             }
 
             using var compressedStream = new MemoryStream(reader.RemainingBytes.ToArray());
-            using var bzipStream = new BZip2Stream(compressedStream, CompressionMode.Decompress, false);
+            using var bzipStream = BZip2Stream.Create(compressedStream, CompressionMode.Decompress, false);
             using var decompressedStream = new MemoryStream((int)decompressedSize);
             bzipStream.CopyTo(decompressedStream);
             data = decompressedStream.ToArray();
